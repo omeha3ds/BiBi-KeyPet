@@ -149,11 +149,24 @@ static void spring(spring_t *s, float to, float stiff, float zeta, float dt)
     s->x += s->v * dt;
 }
 
+typedef struct {
+    int theme;
+    uint32_t tint_col;
+    lv_opa_t tint_opa;
+    float blush;
+    struct {
+        float x, y, eff_w, eh, ang;
+        float spx, spy;
+        float look_x, look_y, pw, ph, heart, glint, lid, tilt, smile, wet, veins;
+    } eye[2];
+} liq_snap_t;
+
 static struct {
     lv_obj_t *canvas, *liquid, *text;
     lv_draw_buf_t *buf, *back; /* back: a second canvas when the face renders in the background (face_start) */
     face_t rface;              /* the frame being drawn in the background: a snapshot of face */
     face_rect_t front_rects[4], back_rects[4], liq_rects[4];
+    liq_snap_t liq_snap;
     bool pending, liq_was;
     int eye_style;             /* PIP_EYES_PLAIN (0) or PIP_EYES_LIQUID (1), preserved across eco mode */
     lv_color_t liq_tint_col;
@@ -1020,27 +1033,102 @@ static void liquid_eye_geom(const eye_t *e, int idx, float *eff_w, float *eh, fl
 static void liquid_bounds(face_rect_t out[4])
 {
     face_rect_t none = {0, 0, -1, -1};
+    bool is_obs = (theme_index() == TH_OBSIDIAN);
     for (int i = 0; i < 2; i++) {
         const eye_t *e = &s.face.eye[i];
         float eff_w, eh, ang;
         liquid_eye_geom(e, i, &eff_w, &eh, &ang);
-        float hw = (LIQ_SCLERA_W * 0.5f) * (eff_w / (2.0f * LIQ_SCLERA_RX));
-        float hh = (LIQ_SCLERA_H * 0.5f) * (eh / (2.0f * LIQ_SCLERA_RY));
-        float ca = fabsf(cosf(ang)), sa = fabsf(sinf(ang));
-        float bx = ca * hw + sa * hh + 8.0f, by = sa * hw + ca * hh + 8.0f;
+        float rx = eff_w * 0.5f;
+        float ry = eh * 0.5f;
+        if (is_obs) {
+            /* Obsidian sprite includes a 9.5 px outer cyan glow halo in sprite space */
+            rx *= (LIQ_SCLERA_RX + 9.5f) / (float)LIQ_SCLERA_RX;
+            ry *= (LIQ_SCLERA_RY + 9.5f) / (float)LIQ_SCLERA_RY;
+        }
+        /* Exact axis-aligned bounding box of rotated ellipse (+2.5 px AA/rounding margin) */
+        float c = cosf(ang), si = sinf(ang);
+        float bx = hypotf(rx * c, ry * si) + 2.5f;
+        float by = hypotf(rx * si, ry * c) + 2.5f;
         out[i] = (face_rect_t){
             LV_MAX(0, (int)floorf(e->x - bx)), LV_MAX(0, (int)floorf(e->y - by)),
             LV_MIN(SCR - 1, (int)ceilf(e->x + bx)), LV_MIN(SCR - 1, (int)ceilf(e->y + by)),
         };
         if (s.face.blush > 0.01f) {
-            float brx = e->w * 0.38f + 4.0f, bry = e->h * 0.10f + 8.0f;
-            float bcy = e->y + eh * 0.5f + bry * 0.45f;
+            float b_eh = fmaxf(e->h, 11.0f);
+            float brx = e->w * 0.36f + 3.0f, bry = e->h * 0.10f + 5.0f;
+            float bcy = e->y + b_eh * 0.5f + bry * 0.45f;
             out[2 + i] = (face_rect_t){
-                LV_MAX(0, (int)floorf(e->x - brx)), LV_MAX(0, (int)floorf(bcy - bry)),
-                LV_MIN(SCR - 1, (int)ceilf(e->x + brx)), LV_MIN(SCR - 1, (int)ceilf(bcy + bry)),
+                LV_MAX(0, (int)floorf(e->x - brx)), LV_MAX(0, (int)floorf(bcy - bry - 3.0f)),
+                LV_MIN(SCR - 1, (int)ceilf(e->x + brx)), LV_MIN(SCR - 1, (int)ceilf(bcy + bry + 3.0f)),
             };
         } else out[2 + i] = none;
     }
+}
+
+static liq_snap_t liquid_snapshot(void)
+{
+    liq_snap_t sn;
+    sn.theme = theme_index();
+    sn.tint_col = lv_color_to_u32(s.liq_tint_col);
+    sn.tint_opa = s.liq_tint_opa;
+    sn.blush = s.face.blush;
+    for (int i = 0; i < 2; i++) {
+        const eye_t *e = &s.face.eye[i];
+        float eff_w, eh, ang;
+        liquid_eye_geom(e, i, &eff_w, &eh, &ang);
+        float rx = eff_w * 0.5f, ry = eh * 0.5f;
+        float ca = cosf(ang), sa = sinf(ang);
+        float slx = -rx * 0.24f + sinf(e->look_x) * rx * 0.22f;
+        float sly = -ry * 0.38f + sinf(e->look_y) * ry * 0.18f;
+        sn.eye[i].x = e->x;
+        sn.eye[i].y = e->y;
+        sn.eye[i].eff_w = eff_w;
+        sn.eye[i].eh = eh;
+        sn.eye[i].ang = ang;
+        sn.eye[i].spx = e->x + slx * ca - sly * sa;
+        sn.eye[i].spy = e->y + slx * sa + sly * ca;
+        sn.eye[i].look_x = e->look_x;
+        sn.eye[i].look_y = e->look_y;
+        sn.eye[i].pw = e->pw;
+        sn.eye[i].ph = e->ph;
+        sn.eye[i].heart = e->heart;
+        sn.eye[i].glint = e->glint;
+        sn.eye[i].lid = e->lid;
+        sn.eye[i].tilt = e->tilt;
+        sn.eye[i].smile = e->smile;
+        sn.eye[i].wet = e->wet;
+        sn.eye[i].veins = e->veins;
+    }
+    return sn;
+}
+
+static bool liquid_snap_same(const liq_snap_t *a, const liq_snap_t *b)
+{
+    if (a->theme != b->theme || a->tint_opa != b->tint_opa || (a->tint_opa > 0 && a->tint_col != b->tint_col))
+        return false;
+    if (fabsf(a->blush - b->blush) >= 0.004f) return false;
+    for (int i = 0; i < 2; i++) {
+        if (fabsf(a->eye[i].x - b->eye[i].x) >= 0.25f ||
+            fabsf(a->eye[i].y - b->eye[i].y) >= 0.25f ||
+            fabsf(a->eye[i].eff_w - b->eye[i].eff_w) >= 0.25f ||
+            fabsf(a->eye[i].eh - b->eye[i].eh) >= 0.25f ||
+            fabsf(a->eye[i].spx - b->eye[i].spx) >= 0.25f ||
+            fabsf(a->eye[i].spy - b->eye[i].spy) >= 0.25f ||
+            fabsf(a->eye[i].ang - b->eye[i].ang) >= 0.002f ||
+            fabsf(a->eye[i].look_x - b->eye[i].look_x) >= 0.004f ||
+            fabsf(a->eye[i].look_y - b->eye[i].look_y) >= 0.004f ||
+            fabsf(a->eye[i].pw - b->eye[i].pw) >= 0.003f ||
+            fabsf(a->eye[i].ph - b->eye[i].ph) >= 0.003f ||
+            fabsf(a->eye[i].heart - b->eye[i].heart) >= 0.004f ||
+            fabsf(a->eye[i].glint - b->eye[i].glint) >= 0.005f ||
+            fabsf(a->eye[i].lid - b->eye[i].lid) >= 0.002f ||
+            fabsf(a->eye[i].tilt - b->eye[i].tilt) >= 0.003f ||
+            fabsf(a->eye[i].smile - b->eye[i].smile) >= 0.002f ||
+            fabsf(a->eye[i].wet - b->eye[i].wet) >= 0.005f ||
+            fabsf(a->eye[i].veins - b->eye[i].veins) >= 0.005f)
+            return false;
+    }
+    return true;
 }
 
 static void liquid_draw_cb(lv_event_t *ev)
@@ -1310,6 +1398,28 @@ static void liquid_draw_cb(lv_event_t *ev)
     }
 }
 
+#define IDLE_FRAME_MS 50 /* asleep & quiet idle: 20 fps (smooth breathing, ~3x lower CPU/QSPI load) */
+
+static uint32_t pip_target_frame_ms(void)
+{
+    if (s.eco) return ECO_FRAME_MS;
+    if (s.blink_t >= 0 || s.wink_t >= 0 || s.touching || s.react_left > 0 || s.intro >= 0 || s.glance_left > 0)
+        return 16;
+    if (fabsf(s.open.v) > 0.08f || fabsf(s.squash.v) > 0.08f ||
+        fabsf(s.look_x.v) > 0.08f || fabsf(s.look_y.v) > 0.08f ||
+        fabsf(s.head_yaw.v) > 0.08f || fabsf(s.head_pitch.v) > 0.08f || fabsf(s.head_roll.v) > 0.08f ||
+        fabsf(s.nod.v) > 0.08f || fabsf(s.wag.v) > 0.08f || s.imu.shaking || s.imu.energy > 0.08f)
+        return 16;
+    for (int i = 0; i < 2; i++)
+        for (int k = 0; k < SHAPE_N; k++)
+            if (fabsf(s.shape[i][k].v) > 0.08f) return 16;
+    if (s.shown == PIP_ASLEEP) return IDLE_FRAME_MS;
+    const mood_def_t *m = &moods[s.shown];
+    if (m->tremble > 0.01f || s.shown == PIP_DIZZY || s.shown == PIP_LOVE || s.shown == PIP_GLOOMY || s.shown == PIP_SWEARING)
+        return 16;
+    return IDLE_FRAME_MS;
+}
+
 static void tick_cb(lv_timer_t *t)
 {
     (void)t;
@@ -1317,13 +1427,20 @@ static void tick_cb(lv_timer_t *t)
     s.last_tick = lv_tick_get();
     update(fminf(el / 1000.0f, 0.1f));
     if (s.dark || lv_obj_get_screen(s.canvas) != lv_screen_active()) { /* dark, or an app is open: keep living, skip drawing */
+        if (s.dark) s.liq_was = false;
         s.last_swap = lv_tick_get(); /* and the time away is no slow frame */
         return;
     }
+    uint32_t frame_ms = pip_target_frame_ms();
     if (pip_eyes_liquid_now()) {
         if (face_start && face_busy) return; /* let any in-flight background plain frame finish first */
         s.pending = false;
-        if (lv_tick_elaps(s.last_draw) < 16) return; /* cap at 60 fps */
+        if (s.liq_was && lv_tick_elaps(s.last_draw) < frame_ms) return;
+        liq_snap_t snap = liquid_snapshot();
+        if (s.liq_was && liquid_snap_same(&s.liq_snap, &snap)) {
+            s.last_swap = lv_tick_get();
+            return;
+        }
         s.last_draw = lv_tick_get();
         face_rect_t now[4];
         liquid_bounds(now);
@@ -1339,6 +1456,7 @@ static void tick_cb(lv_timer_t *t)
                 lv_obj_invalidate_area(s.liquid, &r);
             }
         }
+        s.liq_snap = snap;
         memcpy(s.liq_rects, now, sizeof s.liq_rects);
         frame_took((float)lv_tick_elaps(s.last_swap));
         s.last_swap = lv_tick_get();
@@ -1361,7 +1479,7 @@ static void tick_cb(lv_timer_t *t)
             frame_took((float)lv_tick_elaps(s.last_swap));
             s.last_swap = lv_tick_get();
         }
-        if (s.eco && lv_tick_elaps(s.last_draw) < ECO_FRAME_MS) return; /* the cores rest until the next frame is due */
+        if (frame_ms > 16 && lv_tick_elaps(s.last_draw) < frame_ms) return; /* the cores rest until the next frame is due */
         s.last_draw = lv_tick_get();
         s.rface = s.face; /* this moment's eyes, drawn over what the back canvas held two frames ago */
         memcpy(s.rface.drawn, s.back_rects, sizeof s.rface.drawn);
@@ -1369,7 +1487,7 @@ static void tick_cb(lv_timer_t *t)
         face_start(&s.rface, (uint16_t *)s.back->data, SCR, SCR);
         return;
     }
-    if (s.eco && lv_tick_elaps(s.last_draw) < ECO_FRAME_MS) return;
+    if (frame_ms > 16 && lv_tick_elaps(s.last_draw) < frame_ms) return;
     s.last_draw = lv_tick_get();
     face_rect_t was[4];
     memcpy(was, s.face.drawn, sizeof was);
