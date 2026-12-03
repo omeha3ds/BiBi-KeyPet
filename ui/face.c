@@ -39,6 +39,8 @@ static inline float rsqrt(float x)
 static inline float sqrt_fast(float x) { return x > 0 ? x * rsqrt(x) : 0; }
 static inline int mini(int a, int b) { return a < b ? a : b; }
 static inline int maxi(int a, int b) { return a > b ? a : b; }
+static inline int floori(float v) { int i = (int)v; return i - (v < (float)i); }
+static inline int ceili(float v) { int i = (int)v; return i + (v > (float)i); }
 /* libm's sinf and atan2f cost hundreds of cycles there; for the tears and the veins these are plenty
    (errors ~2e-4 and ~1e-5 rad: a fraction of a pixel on the screen) */
 static inline float sin_fast(float x)
@@ -79,10 +81,11 @@ static face_rect_t rect_union(face_rect_t a, face_rect_t b)
 
 /* rgb = eye * shade blended toward pupil by p, laid over dst with coverage a.
    Ordered dithering hides RGB565 banding in the soft edges. */
-static uint16_t pixel(uint16_t eye, uint16_t pupil, float shade, float p, float a, uint16_t dst, int x, int y)
+FACE_HOT static uint16_t pixel(uint16_t eye, uint16_t pupil, float shade, float p, float a, uint16_t dst, int x, int y)
 {
-    static const float bayer[4][4] = {{0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}};
-    float d = (bayer[y & 3][x & 3] + 0.5f) / 16.0f;
+    static const float bayer[4][4] = {{0.5f / 16, 8.5f / 16, 2.5f / 16, 10.5f / 16}, {12.5f / 16, 4.5f / 16, 14.5f / 16, 6.5f / 16},
+                                      {3.5f / 16, 11.5f / 16, 1.5f / 16, 9.5f / 16}, {15.5f / 16, 7.5f / 16, 13.5f / 16, 5.5f / 16}};
+    float d = bayer[y & 3][x & 3];
     float e = shade * (1 - p) * a, q = p * a, k = 1 - a;
     int r = (int)(((eye >> 11) & 31) * e + ((pupil >> 11) & 31) * q + ((dst >> 11) & 31) * k + d);
     int g = (int)(((eye >> 5) & 63) * e + ((pupil >> 5) & 63) * q + ((dst >> 5) & 63) * k + d);
@@ -91,7 +94,7 @@ static uint16_t pixel(uint16_t eye, uint16_t pupil, float shade, float p, float 
 }
 
 /* Rounded box SDF (negative inside) */
-static float rbox(float x, float y, float hw, float hh, float r)
+FACE_HOT static float rbox(float x, float y, float hw, float hh, float r)
 {
     float qx = fabsf(x) - hw + r, qy = fabsf(y) - hh + r;
     float ox = mx(qx, 0), oy = mx(qy, 0);
@@ -111,7 +114,7 @@ static inline float heart(float x, float y)
     return sqrt_fast(d) * (x > y ? 1 : -1);
 }
 
-static uint16_t mix565(uint16_t a, uint16_t b, float t)
+FACE_HOT static uint16_t mix565(uint16_t a, uint16_t b, float t)
 {
     int r = (int)(((a >> 11) & 31) * (1 - t) + ((b >> 11) & 31) * t + 0.5f);
     int g = (int)(((a >> 5) & 63) * (1 - t) + ((b >> 5) & 63) * t + 0.5f);
@@ -238,7 +241,7 @@ typedef struct { float prev_row[MAX_W]; pupil_line_t lines[2]; } band_t;
 
 /* Fill one 2-px sample line of the pupil SDF (row Y, x = x0, x0+2, ..., x0+2*pbw).
    Computes taper squeeze once per line (no software FPU divide per sample) and skips outside the eye. */
-FACE_HOT static void pupil_fill_line(const eye_t *e, const eye_setup_t *s, int x0, int Y, int pbw, pupil_line_t *l)
+static void pupil_fill_line(const eye_t *e, const eye_setup_t *s, int x0, int Y, int pbw, pupil_line_t *l)
 {
     l->y = Y;
     const float sy = (float)Y - e->y;
@@ -298,8 +301,8 @@ FACE_HOT static void pupil_fill_line(const eye_t *e, const eye_setup_t *s, int x
     }
 }
 
-/* rows y0..y1-1 of one eye; two cores can each take a band */
-FACE_HOT static void eye_rows(const face_t *f, const eye_t *e, const eye_setup_t *s, uint16_t *buf, int w, int y0, int y1, band_t *band)
+/* rows y0..y1-1 of one eye (full shader for veins/wet/glint/heart/spiral/shading); two cores can each take a band */
+__attribute__((noinline)) static void eye_rows(const face_t *f, const eye_t *e, const eye_setup_t *s, uint16_t *buf, int w, int y0, int y1, band_t *band)
 {
     const float cr = s->cr, sr = s->sr, A = s->A, B = s->B, C = s->C, ext_y = s->ext_y, a = s->a, b = s->b;
     const v3 c0 = s->c0, c1 = s->c1, d = s->d;
@@ -612,6 +615,408 @@ FACE_HOT static void eye_rows(const face_t *f, const eye_t *e, const eye_setup_t
     }
 }
 
+static inline void fill_span(uint16_t *dst, int count, uint16_t val)
+{
+    if (count <= 0) return;
+    if ((uintptr_t)dst & 2) { *dst++ = val; count--; }
+    uint32_t v32 = (uint32_t)val | ((uint32_t)val << 16);
+    uint32_t *d32 = (uint32_t *)dst;
+    int n2 = count >> 1;
+    while (n2--) *d32++ = v32;
+    if (count & 1) *(uint16_t *)d32 = val;
+}
+
+FACE_HOT __attribute__((noinline)) static float pupil_pd_at(const eye_setup_t *s, float sx, float b2sy, float csy2,
+                                                            float sy_c1d, float sy_c1g, float sy_c1t1, float sy_c1t2, bool *real_out)
+{
+    float k = 1.0f - (s->A * sx * sx + b2sy * sx + csy2);
+    float od = sx * s->c0d + sy_c1d;
+    float t = (-od + sqrt_fast(s->dd * k)) * s->inv_dd;
+    if (sx * s->c0g + sy_c1g + t * s->dg <= 0) { *real_out = false; return 1.0f; }
+    *real_out = true;
+    float ps = sx * s->c0t1 + sy_c1t1 + t * s->dt1;
+    float pt = sx * s->c0t2 + sy_c1t2 + t * s->dt2;
+    float ux = ps * s->inv_pw, uy = pt * s->inv_ph;
+    return (sqrt_fast(ux * ux + uy * uy) - 1.0f) * s->pmin;
+}
+
+static inline float wob_at(const eye_t *e, const eye_setup_t *s, float sx, float sy)
+{
+    if (e->wobble <= 0) return 0;
+    float rl = rsqrt(sx * sx + sy * sy + 1e-6f), c1_ = sx * rl, s1_ = sy * rl;
+    float c2 = c1_ * c1_ - s1_ * s1_, s2 = 2 * s1_ * c1_;
+    float c3 = c2 * c1_ - s2 * s1_, s3 = s2 * c1_ + c2 * s1_;
+    float c5 = c3 * c2 - s3 * s2, s5 = s3 * c2 + c3 * s2;
+    return e->wobble * (0.3f * (s2 * s->w2c + c2 * s->w2s) + 0.5f * (s3 * s->w3c + c3 * s->w3s) + 0.2f * (s5 * s->w5c + c5 * s->w5s));
+}
+
+static inline uint16_t blend_2_fast(int er, int eg, int eb, int pr, int pg, int pb, float p, bool sw)
+{
+    int k = (int)(p * 256.0f + 0.5f);
+    int r = (er * (256 - k) + pr * k + 128) >> 8;
+    int g = (eg * (256 - k) + pg * k + 128) >> 8;
+    int b = (eb * (256 - k) + pb * k + 128) >> 8;
+    return swap_if((uint16_t)(r << 11 | g << 5 | b), sw);
+}
+
+static inline uint16_t blend_cov0_fast(int cr_, int cg_, int cb_, float a, bool sw)
+{
+    int k = (int)(a * 256.0f + 0.5f);
+    int r = (cr_ * k + 128) >> 8;
+    int g = (cg_ * k + 128) >> 8;
+    int b = (cb_ * k + 128) >> 8;
+    return swap_if((uint16_t)(r << 11 | g << 5 | b), sw);
+}
+
+/* Fast span-based renderer for flat plain eyes (shading == 0, no veins/wet/glint/heart/spiral/square):
+   tracks the convex pupil interval [p0, p1] per row with row-to-row coherence, fills solid sclera and pupil
+   spans with 32-bit stores, and evaluates exact antialiased pixels only along the thin silhouette/pupil edges. */
+FACE_HOT __attribute__((noinline)) static void eye_rows_fast(const face_t *f, const eye_t *e, const eye_setup_t *s, uint16_t *buf, int w, int y0, int y1)
+{
+    const float cr = s->cr, sr = s->sr, A = s->A, B = s->B, C = s->C, inv_ext_y = s->inv_ext_y;
+    const float lid = s->lid, smile = s->smile, lid_y = s->lid_y, lid_n = s->lid_n, cut_r = s->cut_r, cut_y = s->cut_y, taper = s->taper;
+    const float grad_hint = s->grad_hint, r_min = s->r_min, inv_r_min = 1.0f / r_min, wb = s->wb;
+    const uint16_t pupil_color = s->pupil_color, eye_color = f->color;
+    const int er = (eye_color >> 11) & 31, eg = (eye_color >> 5) & 63, eb = eye_color & 31;
+    const int pr = (pupil_color >> 11) & 31, pg = (pupil_color >> 5) & 63, pb = pupil_color & 31;
+    const bool sw = f->swapped;
+    const float rw = f->rim_width > 0 ? f->rim_width : 0;
+    const bool has_rim = rw > 0;
+    const uint16_t ink_white = swap_if(eye_color, sw), ink_pupil = swap_if(pupil_color, sw);
+    const face_rect_t r = s->r, P = s->pupil;
+    if (y0 < r.y1) y0 = r.y1;
+    if (y1 > r.y2 + 1) y1 = r.y2 + 1;
+    if (y0 >= y1) return;
+
+    const float al = lid > 0 ? lid_n * (e->tilt * cr + sr) : 0;
+    const float inv_al = fabsf(al) >= 1e-6f ? (1.0f / al) : 0;
+    const float ucx = -sr * cut_y, vcy = cr * cut_y;
+    const float R_k1 = cut_r - 2.0f, R_k1_2 = R_k1 * R_k1;
+    const float R_h0 = cut_r + 1.5f + rw, R_h0_2 = R_h0 * R_h0;
+    const float xo = e->x - 0.5f;
+    const float steep_thr = 0.45f * grad_hint, thr_in = 1.15f * grad_hint, thr_out = 0.85f * grad_hint;
+
+    bool prev_p_valid = false;
+    int prev_p0 = 0, prev_p1 = 0;
+
+    for (int y = y0; y < y1; y++) {
+        const float sy = y + 0.5f - e->y;
+        const float inv_sq = 1.0f + taper * sy * inv_ext_y;
+        const float squeeze = (taper != 0) ? (1.0f / inv_sq) : 1.0f;
+        const float mf = squeeze > 1.0f ? squeeze : 1.0f;
+        float s0, s1, e0 = 0, e1 = 0, wob_l = 0, wob_r = 0, e_mid = 0;
+        const float b2sy = 2.0f * B * sy, csy2 = C * sy * sy, bsy = B * sy, csy = C * sy;
+        bool has_e = span(s, sy, 1.0f, &e0, &e1);
+        int xa = r.x2 + 1, xb = r.x1 - 1, fa = 1, fb = 0, h0a = 1, h0b = 0;
+        int k0a = 1, k0b = 0, k1a = 1, k1b = 0;
+        if (lid > 0) {
+            float be = lid_n * (lid_y + e->tilt * sr * sy - cr * sy) + 0.5f - 2.0f;
+            if (inv_al == 0) { if (be >= 0) k0a = r.x1, k0b = r.x2; }
+            else if (al > 0) k0a = ceili(-be * inv_al + xo), k0b = r.x2;
+            else k0a = r.x1, k0b = floori(-be * inv_al + xo);
+        }
+        if (smile > 0) {
+            float dv = sy - vcy;
+            if (R_k1 > 0 && dv * dv < R_k1_2) {
+                float h = sqrt_fast(R_k1_2 - dv * dv);
+                k1a = ceili(xo + ucx - h), k1b = floori(xo + ucx + h);
+            }
+        }
+        if (has_e) {
+            e_mid = 0.5f * (e0 + e1);
+            wob_l = wob_at(e, s, e0, sy);
+            wob_r = wob_at(e, s, e1, sy);
+            float gxl = A * e0 + bsy, gyl = B * e0 + csy, gL = sqrt_fast(gxl * gxl + gyl * gyl);
+            float gxr = A * e1 + bsy, gyr = B * e1 + csy, gR = sqrt_fast(gxr * gxr + gyr * gyr);
+            float g_row = mx(gL, gR);
+            float q_out = 1.0f + 2.0f * (1.25f + mx(wob_l, wob_r)) * mf * g_row;
+            if (q_out < 1.0f) q_out = 1.0f;
+            if (span(s, sy, q_out, &s0, &s1)) xa = maxi(r.x1, floori(xo + s0 * inv_sq) - 1), xb = mini(r.x2, ceili(xo + s1 * inv_sq) + 1);
+            if (xa > xb || (k0a <= xa && k0b >= xb) || (k1a <= xa && k1b >= xb)) {
+                prev_p_valid = false;
+                continue;
+            }
+            float q_in = 1.0f - 2.0f * (1.25f + rw - mn(wob_l, wob_r)) * mf * g_row;
+            float i0, i1;
+            if (q_in > 0 && span(s, sy, q_in, &i0, &i1)) {
+                fa = maxi(xa, ceili(xo + i0 * inv_sq));
+                fb = mini(xb, floori(xo + i1 * inv_sq));
+            }
+        } else {
+            float m_out = (1.5f + wb) * mf;
+            float q_out = (1.0f + m_out * inv_r_min) * (1.0f + m_out * inv_r_min);
+            if (span(s, sy, q_out, &s0, &s1)) xa = maxi(r.x1, floori(xo + s0 * inv_sq) - 1), xb = mini(r.x2, ceili(xo + s1 * inv_sq) + 1);
+            if (xa > xb || (k0a <= xa && k0b >= xb) || (k1a <= xa && k1b >= xb)) {
+                prev_p_valid = false;
+                continue;
+            }
+        }
+        if (fa <= fb) {
+            if (lid > 0) {
+                float be = lid_n * (lid_y + e->tilt * sr * sy - cr * sy) + 0.75f + rw;
+                if (inv_al == 0) { if (be > 0) fb = fa - 1; }
+                else if (al > 0) fb = mini(fb, floori(-be * inv_al + xo));
+                else fa = maxi(fa, ceili(-be * inv_al + xo));
+            }
+            if (smile > 0) {
+                float dv = sy - vcy;
+                if (dv * dv < R_h0_2) {
+                    float h = sqrt_fast(R_h0_2 - dv * dv);
+                    h0a = floori(xo + ucx - h) - 1, h0b = ceili(xo + ucx + h) + 1;
+                }
+            }
+        }
+
+        const float sy_c1d = sy * s->c1d, sy_c1g = sy * s->c1g, sy_c1t1 = sy * s->c1t1, sy_c1t2 = sy * s->c1t2;
+
+        /* Find the convex pupil interval [pout0..pout1] (outer AA) and [pin0..pin1] (solid inner) on this row */
+        bool has_p = false;
+        int p0 = 1, p1 = 0, pout0 = 1, pout1 = 0, pin0 = 1, pin1 = 0;
+        if (y >= P.y1 && y <= P.y2) {
+            int xs0 = maxi(xa, P.x1), xs1 = mini(xb, P.x2);
+            if (xs0 <= xs1) {
+                bool rl = false;
+                if (prev_p_valid) {
+                    int mid = (prev_p0 + prev_p1) >> 1;
+                    if (mid < xs0) mid = xs0;
+                    if (mid > xs1) mid = xs1;
+                    if (pupil_pd_at(s, (mid + 0.5f - e->x) * squeeze, b2sy, csy2, sy_c1d, sy_c1g, sy_c1t1, sy_c1t2, &rl) < 0) {
+                        int x = prev_p0 < xs0 ? xs0 : prev_p0 > mid ? mid : prev_p0;
+                        if (pupil_pd_at(s, (x + 0.5f - e->x) * squeeze, b2sy, csy2, sy_c1d, sy_c1g, sy_c1t1, sy_c1t2, &rl) < 0) {
+                            while (x > xs0 && pupil_pd_at(s, (x - 1.5f - e->x) * squeeze, b2sy, csy2, sy_c1d, sy_c1g, sy_c1t1, sy_c1t2, &rl) < 0) x -= 2;
+                            if (x < xs0) x = xs0;
+                            while (x > xs0 && pupil_pd_at(s, (x - 0.5f - e->x) * squeeze, b2sy, csy2, sy_c1d, sy_c1g, sy_c1t1, sy_c1t2, &rl) < 0) x--;
+                        } else {
+                            while (x < mid && pupil_pd_at(s, (x + 2.5f - e->x) * squeeze, b2sy, csy2, sy_c1d, sy_c1g, sy_c1t1, sy_c1t2, &rl) >= 0) x += 2;
+                            if (x > mid) x = mid;
+                            while (x < mid && pupil_pd_at(s, (x + 0.5f - e->x) * squeeze, b2sy, csy2, sy_c1d, sy_c1g, sy_c1t1, sy_c1t2, &rl) >= 0) x++;
+                        }
+                        p0 = x;
+                        x = prev_p1 > xs1 ? xs1 : prev_p1 < mid ? mid : prev_p1;
+                        if (pupil_pd_at(s, (x + 0.5f - e->x) * squeeze, b2sy, csy2, sy_c1d, sy_c1g, sy_c1t1, sy_c1t2, &rl) < 0) {
+                            while (x < xs1 && pupil_pd_at(s, (x + 2.5f - e->x) * squeeze, b2sy, csy2, sy_c1d, sy_c1g, sy_c1t1, sy_c1t2, &rl) < 0) x += 2;
+                            if (x > xs1) x = xs1;
+                            while (x < xs1 && pupil_pd_at(s, (x + 1.5f - e->x) * squeeze, b2sy, csy2, sy_c1d, sy_c1g, sy_c1t1, sy_c1t2, &rl) < 0) x++;
+                        } else {
+                            while (x > mid && pupil_pd_at(s, (x - 1.5f - e->x) * squeeze, b2sy, csy2, sy_c1d, sy_c1g, sy_c1t1, sy_c1t2, &rl) >= 0) x -= 2;
+                            if (x < mid) x = mid;
+                            while (x > mid && pupil_pd_at(s, (x + 0.5f - e->x) * squeeze, b2sy, csy2, sy_c1d, sy_c1g, sy_c1t1, sy_c1t2, &rl) >= 0) x--;
+                        }
+                        p1 = x;
+                        has_p = true;
+                    }
+                }
+                if (!has_p) { /* first pupil row or narrow top/bottom tip: coarse scan + binary search */
+                    int span_w = xs1 - xs0, st = maxi(3, span_w >> 3);
+                    int best_x = xs0;
+                    float best_pd = 1e9f;
+                    for (int x = xs0; ; x += st) {
+                        if (x > xs1) x = xs1;
+                        float pd = pupil_pd_at(s, (x + 0.5f - e->x) * squeeze, b2sy, csy2, sy_c1d, sy_c1g, sy_c1t1, sy_c1t2, &rl);
+                        if (pd < best_pd) best_pd = pd, best_x = x;
+                        if (x == xs1) break;
+                    }
+                    if (best_pd < 0) {
+                        int lo = xs0, hi = best_x;
+                        if (pupil_pd_at(s, (lo + 0.5f - e->x) * squeeze, b2sy, csy2, sy_c1d, sy_c1g, sy_c1t1, sy_c1t2, &rl) < 0) p0 = lo;
+                        else {
+                            while (hi - lo > 1) {
+                                int m = (lo + hi) >> 1;
+                                if (pupil_pd_at(s, (m + 0.5f - e->x) * squeeze, b2sy, csy2, sy_c1d, sy_c1g, sy_c1t1, sy_c1t2, &rl) < 0) hi = m;
+                                else lo = m;
+                            }
+                            p0 = hi;
+                        }
+                        lo = best_x, hi = xs1;
+                        if (pupil_pd_at(s, (hi + 0.5f - e->x) * squeeze, b2sy, csy2, sy_c1d, sy_c1g, sy_c1t1, sy_c1t2, &rl) < 0) p1 = hi;
+                        else {
+                            while (hi - lo > 1) {
+                                int m = (lo + hi) >> 1;
+                                if (pupil_pd_at(s, (m + 0.5f - e->x) * squeeze, b2sy, csy2, sy_c1d, sy_c1g, sy_c1t1, sy_c1t2, &rl) < 0) lo = m;
+                                else hi = m;
+                            }
+                            p1 = lo;
+                        }
+                        has_p = true;
+                    } else if (best_pd < 0.04f) { /* grazing top/bottom AA tip: narrow AA-only zone */
+                        pout0 = maxi(xs0, best_x - st), pout1 = mini(xs1, best_x + st);
+                        pin0 = 1, pin1 = 0;
+                        has_p = true;
+                        prev_p_valid = false;
+                        goto pupil_ready;
+                    }
+                }
+                if (has_p) {
+                    prev_p_valid = true, prev_p0 = p0, prev_p1 = p1;
+                    /* Measure actual horizontal slope right at p0 and p1: on 95% of rows only 2 px per edge need AA! */
+                    float pd_p0 = pupil_pd_at(s, (p0 + 0.5f - e->x) * squeeze, b2sy, csy2, sy_c1d, sy_c1g, sy_c1t1, sy_c1t2, &rl);
+                    float pd_p0l = pupil_pd_at(s, (p0 - 0.5f - e->x) * squeeze, b2sy, csy2, sy_c1d, sy_c1g, sy_c1t1, sy_c1t2, &rl);
+                    float pd_p1 = pupil_pd_at(s, (p1 + 0.5f - e->x) * squeeze, b2sy, csy2, sy_c1d, sy_c1g, sy_c1t1, sy_c1t2, &rl);
+                    float pd_p1r = pupil_pd_at(s, (p1 + 1.5f - e->x) * squeeze, b2sy, csy2, sy_c1d, sy_c1g, sy_c1t1, sy_c1t2, &rl);
+                    if (pd_p0l - pd_p0 >= steep_thr) {
+                        pout0 = maxi(xs0, p0 - 1);
+                        pin0 = p0 + 1;
+                    } else {
+                        pout0 = maxi(xs0, p0 - 2);
+                        for (int k_ = 0; k_ < 4 && pout0 > xs0 && pupil_pd_at(s, (pout0 + 0.5f - e->x) * squeeze, b2sy, csy2, sy_c1d, sy_c1g, sy_c1t1, sy_c1t2, &rl) < thr_out; k_++)
+                            pout0 = maxi(xs0, pout0 - 2);
+                        pin0 = p0 + 1;
+                        while (pin0 <= p1 && pupil_pd_at(s, (pin0 + 0.5f - e->x) * squeeze, b2sy, csy2, sy_c1d, sy_c1g, sy_c1t1, sy_c1t2, &rl) > -thr_in) pin0 += 2;
+                    }
+                    if (pd_p1r - pd_p1 >= steep_thr) {
+                        pin1 = p1 - 1;
+                        pout1 = mini(xs1, p1 + 1);
+                    } else {
+                        pout1 = mini(xs1, p1 + 2);
+                        for (int k_ = 0; k_ < 4 && pout1 < xs1 && pupil_pd_at(s, (pout1 + 0.5f - e->x) * squeeze, b2sy, csy2, sy_c1d, sy_c1g, sy_c1t1, sy_c1t2, &rl) < thr_out; k_++)
+                            pout1 = mini(xs1, pout1 + 2);
+                        pin1 = p1 - 1;
+                        while (pin1 >= pin0 && pupil_pd_at(s, (pin1 + 0.5f - e->x) * squeeze, b2sy, csy2, sy_c1d, sy_c1g, sy_c1t1, sy_c1t2, &rl) > -thr_in) pin1 -= 2;
+                    }
+                } else {
+                    prev_p_valid = false;
+                }
+            } else {
+                prev_p_valid = false;
+            }
+        } else {
+            prev_p_valid = false;
+        }
+pupil_ready:;
+
+        bool up_ready = false, last_pd_real = false;
+        int last_pd_x = -10000;
+        float last_pd_val = 1.0f;
+        float sy_up = 0, squeeze_up = 0, b2sy_up = 0, csy2_up = 0, sy_c1d_up = 0, sy_c1g_up = 0, sy_c1t1_up = 0, sy_c1t2_up = 0;
+        const bool need_euv = lid > 0 || smile > 0;
+        uint16_t *row = &buf[y * w];
+
+        for (int x = xa; x <= xb; ) {
+            if (x >= k0a && x <= k0b) { x = k0b + 1; continue; }
+            if (x >= k1a && x <= k1b) { x = k1b + 1; continue; }
+
+            if (x >= fa && x <= fb && !(x >= h0a && x <= h0b)) {
+                int seg_end = (h0a <= h0b && x < h0a && h0a - 1 < fb) ? h0a - 1 : fb;
+                if (!has_p || x > pout1) {
+                    fill_span(&row[x], seg_end - x + 1, ink_white);
+                    x = seg_end + 1;
+                    continue;
+                }
+                if (x < pout0) {
+                    int e_w = mini(seg_end, pout0 - 1);
+                    fill_span(&row[x], e_w - x + 1, ink_white);
+                    x = e_w + 1;
+                    continue;
+                }
+                if (pin0 <= pin1 && x >= pin0 && x <= pin1) {
+                    int e_p = mini(seg_end, pin1);
+                    fill_span(&row[x], e_p - x + 1, ink_pupil);
+                    x = e_p + 1;
+                    continue;
+                }
+                /* Thin 2-px AA edge of the pupil inside the solid eye */
+                bool rc = false;
+                float sx_c = (x + 0.5f - e->x) * squeeze;
+                float pd_c = pupil_pd_at(s, sx_c, b2sy, csy2, sy_c1d, sy_c1g, sy_c1t1, sy_c1t2, &rc);
+                float pc = 0.0f;
+                if (rc) {
+                    bool rl = false, ru = false;
+                    float pd_l = (last_pd_x == x - 1) ? (rl = last_pd_real, last_pd_val)
+                                                      : pupil_pd_at(s, sx_c - squeeze, b2sy, csy2, sy_c1d, sy_c1g, sy_c1t1, sy_c1t2, &rl);
+                    if (!up_ready) {
+                        sy_up = sy - 1.0f;
+                        squeeze_up = (taper != 0) ? (1.0f / (1.0f + taper * sy_up * inv_ext_y)) : 1.0f;
+                        b2sy_up = 2.0f * B * sy_up, csy2_up = C * sy_up * sy_up;
+                        sy_c1d_up = sy_up * s->c1d, sy_c1g_up = sy_up * s->c1g;
+                        sy_c1t1_up = sy_up * s->c1t1, sy_c1t2_up = sy_up * s->c1t2;
+                        up_ready = true;
+                    }
+                    float pd_u = pupil_pd_at(s, (x + 0.5f - e->x) * squeeze_up, b2sy_up, csy2_up, sy_c1d_up, sy_c1g_up, sy_c1t1_up, sy_c1t2_up, &ru);
+                    float gl = rl ? pd_c - pd_l : 0.0f, gu = ru ? pd_c - pd_u : 0.0f;
+                    float grad = (rl && ru) ? sqrt_fast(gl * gl + gu * gu) : rl ? fabsf(gl) : ru ? fabsf(gu) : grad_hint;
+                    float gg = mx(grad, 1e-4f);
+                    pc = clamp01(0.5f - pd_c * rsqrt(gg * gg));
+                }
+                last_pd_x = x, last_pd_val = pd_c, last_pd_real = rc;
+                row[x] = pc >= 1.0f ? ink_pupil : pc <= 0.0f ? ink_white : blend_2_fast(er, eg, eb, pr, pg, pb, pc, sw);
+                x++;
+                continue;
+            }
+
+            /* Outer rim, lid edge, or smile edge pixel */
+            float u = x + 0.5f - e->x, sx = u * squeeze;
+            float Q = A * sx * sx + b2sy * sx + csy2;
+            float gx = A * sx + bsy, gy = B * sx + csy, g2 = gx * gx + gy * gy, k = 1.0f - Q;
+            if (k < 0 && k * k >= s->in_k * g2) { if (fa <= fb && x > fb) break; x++; continue; }
+            bool inside = k > 0 && k * k >= s->in_k * g2;
+            bool deep = !has_rim ? inside : (k > 0 && k * k >= s->rim_k * g2);
+            float wob = deep ? 0 : (has_e ? (sx < e_mid ? wob_l : wob_r) : wob_at(e, s, sx, sy));
+            float d_ell = deep ? rw + 2.0f : wob + k * 0.5f * rsqrt(g2 + 1e-12f);
+            float cov = inside ? 1.0f : clamp01(0.5f + d_ell);
+            if (cov <= 0) { x++; continue; }
+
+            float d_edge = d_ell;
+            if (need_euv) {
+                float eu = cr * u + sr * sy, ev = -sr * u + cr * sy;
+                if (lid > 0) {
+                    float dl = (ev - (lid_y + e->tilt * eu)) * lid_n;
+                    cov *= clamp01(dl + 0.5f);
+                    if (dl < d_edge) d_edge = dl;
+                }
+                if (smile > 0) {
+                    float dy = ev - cut_y;
+                    float ds = sqrt_fast(eu * eu + dy * dy) - cut_r;
+                    cov *= clamp01(ds + 0.5f);
+                    if (ds < d_edge) d_edge = ds;
+                }
+                if (cov <= 0) { x++; continue; }
+            }
+            float rim_a = has_rim ? clamp01(rw - d_edge + 0.5f) : 0;
+
+            float pc = 0.0f;
+            if (has_p && x >= pout0 && x <= pout1) {
+                if (pin0 <= pin1 && x >= pin0 && x <= pin1) {
+                    pc = 1.0f;
+                } else {
+                    bool rc = false;
+                    float pd_c = pupil_pd_at(s, sx, b2sy, csy2, sy_c1d, sy_c1g, sy_c1t1, sy_c1t2, &rc);
+                    if (rc) {
+                        bool rl = false, ru = false;
+                        float pd_l = pupil_pd_at(s, sx - squeeze, b2sy, csy2, sy_c1d, sy_c1g, sy_c1t1, sy_c1t2, &rl);
+                        if (!up_ready) {
+                            sy_up = sy - 1.0f;
+                            squeeze_up = (taper != 0) ? (1.0f / (1.0f + taper * sy_up * inv_ext_y)) : 1.0f;
+                            b2sy_up = 2.0f * B * sy_up, csy2_up = C * sy_up * sy_up;
+                            sy_c1d_up = sy_up * s->c1d, sy_c1g_up = sy_up * s->c1g;
+                            sy_c1t1_up = sy_up * s->c1t1, sy_c1t2_up = sy_up * s->c1t2;
+                            up_ready = true;
+                        }
+                        float pd_u = pupil_pd_at(s, u * squeeze_up, b2sy_up, csy2_up, sy_c1d_up, sy_c1g_up, sy_c1t1_up, sy_c1t2_up, &ru);
+                        float gl = rl ? pd_c - pd_l : 0.0f, gu = ru ? pd_c - pd_u : 0.0f;
+                        float grad = (rl && ru) ? sqrt_fast(gl * gl + gu * gu) : rl ? fabsf(gl) : ru ? fabsf(gu) : grad_hint;
+                        float gg = mx(grad, 1e-4f);
+                        pc = clamp01(0.5f - pd_c * rsqrt(gg * gg));
+                    }
+                }
+            }
+
+            if (cov >= 1.0f && rim_a <= 0 && (pc <= 0.0f || pc >= 1.0f)) {
+                row[x] = pc >= 1.0f ? ink_pupil : ink_white;
+            } else if (rim_a <= 0 && row[x] == 0 && (pc <= 0.0f || pc >= 1.0f)) {
+                row[x] = pc >= 1.0f ? blend_cov0_fast(pr, pg, pb, cov, sw) : blend_cov0_fast(er, eg, eb, cov, sw);
+            } else {
+                uint16_t ecol = eye_color, pcol = pupil_color;
+                if (rim_a > 0) {
+                    ecol = rim_a >= 1.0f ? f->rim_color : mix565(ecol, f->rim_color, rim_a);
+                    pcol = rim_a >= 1.0f ? f->rim_color : mix565(pcol, f->rim_color, rim_a);
+                }
+                row[x] = swap_if(pixel(ecol, pcol, 1.0f, pc, cov, swap_if(row[x], sw), x, y), sw);
+            }
+            x++;
+        }
+    }
+}
+
 /* soft pink oval under the eye, drawn before (behind) the eyes */
 static face_rect_t blush_rect(const eye_t *e, int w, int h, float *rx, float *ry, float *cx, float *cy)
 {
@@ -663,7 +1068,11 @@ FACE_HOT static void frame_rows(void *ctx, int y0, int y1)
     PS
     for (int n = 0; n < 2; n++) { /* the smaller (farther) eye first, so the near one overlaps it */
         int i = n ? 1 - fr->first : fr->first;
-        eye_rows(fr->f, &fr->f->eye[i], &fr->eye[i], fr->buf, fr->w, y0, y1, band);
+        const eye_t *e = &fr->f->eye[i];
+        if (fr->f->shading <= 0 && e->veins <= 0 && e->wet <= 0 && e->spiral <= 0 && e->glint <= 0 && e->heart <= 0 && e->square <= 0.001f)
+            eye_rows_fast(fr->f, e, &fr->eye[i], fr->buf, fr->w, y0, y1);
+        else
+            eye_rows(fr->f, e, &fr->eye[i], fr->buf, fr->w, y0, y1, band);
     }
     PE(6);
     }

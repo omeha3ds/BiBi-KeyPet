@@ -274,15 +274,15 @@ static bool pmu_init(i2c_master_bus_handle_t bus)
 
 static struct { int mv, pct; bool charging, usb; } bat = {.pct = -1};
 
-static void pmu_battery(void)
+static bool pmu_battery_read(void)
 {
     int s1 = pmu_get(AXP_STATUS1), s2 = pmu_get(AXP_STATUS2), pct = pmu_get(AXP_BAT_PERCENT);
     int vh = pmu_get(AXP_VBAT_H), vl = pmu_get(AXP_VBAT_H + 1);
-    if (s1 < 0) return;
+    if (s1 < 0) return false;
     bool present = s1 & 0x08, charging = s2 >= 0 && ((s2 >> 5) & 0x03) == 0x01;
     bat.pct = present && pct >= 0 && pct <= 100 ? pct : -1, bat.charging = charging, bat.usb = s1 & 0x20;
     bat.mv = present && vh >= 0 && vl >= 0 ? (vh & 0x3F) << 8 | vl : 0;
-    shell_battery(bat.pct, charging);
+    return true;
 }
 
 /* ---------- the battery log: a row a minute in flash, to measure what a charge lasts ----------
@@ -398,6 +398,8 @@ static void sensors_task(void *arg)
         last = now;
         int boot = gpio_get_level(BOOT_GPIO);
         bool have_a = imu && qmi_read(a, g), pwr = power && pmu_pwr_pressed();
+        bool have_bat = false;
+        if (power && now - last_bat > 2000000) last_bat = now, have_bat = pmu_battery_read();
 
         ui_lock();
         static bool real_time;
@@ -416,7 +418,7 @@ static void sensors_task(void *arg)
         if (boot_prev && !boot) shell_button(PIP_BTN_BOOT);
         if (!boot_prev && boot) shell_button_up(PIP_BTN_BOOT); /* let go: the remote scrolls while it is held */
         if (pwr) shell_button(PIP_BTN_PWR);
-        if (power && now - last_bat > 2000000) last_bat = now, pmu_battery();
+        if (have_bat) shell_battery(bat.pct, bat.charging);
         theme_keep();
         pip_info_t in;
         pip_get_info(&in);
@@ -881,7 +883,7 @@ void app_main(void)
     xTaskCreatePinnedToCore(lvgl_task, "lvgl", 8192, NULL, 6, &lvgl_handle, 0); /* core 0; the face worker has core 1 */
 
     voice_init(AUDIO_RATE);
-    xTaskCreatePinnedToCore(sensors_task, "sensors", 4096, NULL, 4, NULL, 0);
+    xTaskCreatePinnedToCore(sensors_task, "sensors", 4096, NULL, 5, NULL, 0);
     xTaskCreatePinnedToCore(audio_task, "audio", 4096, NULL, 6, NULL, 0);
     ble_start();
     debug_start();
