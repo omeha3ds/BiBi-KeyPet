@@ -1400,6 +1400,18 @@ static void liquid_draw_cb(lv_event_t *ev)
 
 #define IDLE_FRAME_MS 50 /* asleep & quiet idle: 20 fps (smooth breathing, ~3x lower CPU/QSPI load) */
 
+static uint32_t pip_plain_frame_ms(void)
+{
+    if (s.eco) return ECO_FRAME_MS;
+    /* Keep full 60 fps for all awake moods, emotions, transitions, tilt and reactions; throttle only settled sleep */
+    if (s.shown == PIP_ASLEEP && s.blink_t < 0 && s.wink_t < 0 && !s.touching &&
+        s.react_left <= 0 && s.intro < 0 && s.glance_left <= 0 &&
+        fabsf(s.open.v) < 0.01f && fabsf(s.head_roll.v) < 0.01f &&
+        fabsf(s.head_yaw.v) < 0.01f && fabsf(s.head_pitch.v) < 0.01f)
+        return IDLE_FRAME_MS;
+    return 16;
+}
+
 static uint32_t pip_target_frame_ms(void)
 {
     if (s.eco) return ECO_FRAME_MS;
@@ -1466,6 +1478,7 @@ static void tick_cb(lv_timer_t *t)
         s.liq_was = false;
         lv_obj_invalidate(s.canvas);
     }
+    uint32_t plain_ms = pip_plain_frame_ms();
     if (face_start) { /* the firmware draws the next frame in the background while LVGL shows this one */
         if (face_busy) return;
         if (s.pending) { /* it is ready: swap the canvases and redraw where the eyes were and are */
@@ -1479,7 +1492,7 @@ static void tick_cb(lv_timer_t *t)
             frame_took((float)lv_tick_elaps(s.last_swap));
             s.last_swap = lv_tick_get();
         }
-        if (frame_ms > 16 && lv_tick_elaps(s.last_draw) < frame_ms) return; /* the cores rest until the next frame is due */
+        if (plain_ms > 16 && lv_tick_elaps(s.last_draw) < plain_ms) return; /* the cores rest until the next frame is due */
         s.last_draw = lv_tick_get();
         s.rface = s.face; /* this moment's eyes, drawn over what the back canvas held two frames ago */
         memcpy(s.rface.drawn, s.back_rects, sizeof s.rface.drawn);
@@ -1487,7 +1500,7 @@ static void tick_cb(lv_timer_t *t)
         face_start(&s.rface, (uint16_t *)s.back->data, SCR, SCR);
         return;
     }
-    if (frame_ms > 16 && lv_tick_elaps(s.last_draw) < frame_ms) return;
+    if (plain_ms > 16 && lv_tick_elaps(s.last_draw) < plain_ms) return;
     s.last_draw = lv_tick_get();
     face_rect_t was[4];
     memcpy(was, s.face.drawn, sizeof was);
