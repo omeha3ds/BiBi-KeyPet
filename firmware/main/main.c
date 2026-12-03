@@ -535,6 +535,7 @@ static esp_lcd_panel_io_handle_t lcd_io;
 static esp_lcd_panel_handle_t lcd_panel;
 static esp_lcd_touch_handle_t lcd_touch;
 static SemaphoreHandle_t te_sem, chunk_free, ui_mutex, stream_req, flushed;
+static TaskHandle_t lvgl_handle;
 static uint8_t *chunk_buf[2]; /* internal DMA buffers the rows go out through, allocated once */
 static lv_area_t box, dirty = {0, LCD_H, LCD_W - 1, -1}; /* the rows to send, the rows changed so far */
 static const uint16_t *frame;
@@ -572,12 +573,29 @@ static void flush_cb(lv_display_t *d, const lv_area_t *a, uint8_t *px)
     if (a->y1 < dirty.y1) dirty.y1 = a->y1;
     if (a->y2 > dirty.y2) dirty.y2 = a->y2;
     if (!lv_display_flush_is_last(d)) { lv_display_flush_ready(d); return; }
+    while (face_panel_busy) xSemaphoreTake(flushed, pdMS_TO_TICKS(50)); /* wait if a direct face frame is mid-stream */
     render_ms += ((esp_timer_get_time() - render_start) / 1000.0f - render_ms) * 0.1f;
     box = (lv_area_t){0, dirty.y1 & ~1, LCD_W - 1, dirty.y2 | 1}; /* whole rows: contiguous in the frame */
     if (box.y2 >= LCD_H) box.y2 = LCD_H - 1;
     dirty = (lv_area_t){0, LCD_H, LCD_W - 1, -1};
     frame = (const uint16_t *)px, disp_flushing = d;
     xSemaphoreTake(flushed, 0); /* a "done" left over from a flush nobody waited for */
+    face_panel_busy = 1;
+    __sync_synchronize();
+    xSemaphoreGive(stream_req);
+}
+
+static void face_present_direct(const uint16_t *buf, int y1, int y2)
+{
+    y1 = y1 < 0 ? 0 : (y1 & ~1);
+    y2 = y2 >= LCD_H ? LCD_H - 1 : (y2 | 1);
+    if (y2 < y1) return;
+    box = (lv_area_t){0, y1, LCD_W - 1, y2};
+    frame = buf;
+    disp_flushing = NULL;
+    xSemaphoreTake(flushed, 0);
+    face_panel_busy = 1;
+    __sync_synchronize();
     xSemaphoreGive(stream_req);
 }
 
@@ -626,11 +644,16 @@ static void panel_task(void *arg)
         xSemaphoreTake(te_sem, pdMS_TO_TICKS(25)); /* go on regardless if TE ever stops */
         int64_t t1 = esp_timer_get_time();
         lv_area_t r = box;
+        const uint16_t *src = frame;
+        lv_display_t *disp = disp_flushing;
         frames_sent++;
-        rows_out(r.y1, r.y2, frame + r.y1 * LCD_W);
+        rows_out(r.y1, r.y2, src + r.y1 * LCD_W);
         int64_t t2 = esp_timer_get_time();
-        lv_display_flush_ready(disp_flushing);
+        __sync_synchronize();
+        face_panel_busy = 0;
+        if (disp) lv_display_flush_ready(disp);
         xSemaphoreGive(flushed);
+        if (!disp && lvgl_handle) xTaskNotifyGive(lvgl_handle);
         te_wait_ms += ((t1 - t0) / 1000.0f - te_wait_ms) * 0.1f;
         if (t2 > t1) stream_rows_per_ms += ((r.y2 - r.y1 + 1) * 1000.0f / (t2 - t1) - stream_rows_per_ms) * 0.1f;
         if (t2 > t1) stream_mb_s += ((float)LCD_W * (r.y2 - r.y1 + 1) * 2 / (t2 - t1) - stream_mb_s) * 0.1f;
@@ -669,7 +692,6 @@ static void touch_read(lv_indev_t *indev, lv_indev_data_t *data)
 
 static uint32_t tick_ms(void) { return (uint32_t)(esp_timer_get_time() / 1000); }
 
-static TaskHandle_t lvgl_handle;
 static void lvgl_task(void *arg)
 {
     bool face_woke = false;
@@ -833,6 +855,7 @@ void app_main(void)
     face_parallel = face_two_cores;
     xTaskCreatePinnedToCore(face_master_task, "face bg", 6144, NULL, 5, &face_master, 0);
     face_start = face_start_bg;
+    face_present = face_present_direct;
     lv_display_t *disp = display_start();
     brightness(bright);
     pm_keep_pins(); /* after the drivers set them up */

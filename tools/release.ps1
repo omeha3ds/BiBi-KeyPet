@@ -35,14 +35,22 @@ for p in parts:
     p['data'] = base64.b64encode(open(os.path.join(build, p.pop('file')), 'rb').read()).decode()
 m = re.search(r'PROJECT_VER "([^"]+)"', open(cmake_file, encoding='utf-8').read())
 ver = m.group(1) if m else 'dev'
-info = {'version': ver, 'built': time.strftime('%Y-%m-%d'), 'parts': parts}
+built = time.strftime('%Y-%m-%d %H:%M')
+info = {'version': ver, 'built': built, 'parts': parts}
 os.makedirs(os.path.dirname(out_file), exist_ok=True)
 with open(out_file, 'w', encoding='utf-8', newline='\n') as f:
     f.write("/* Pip's firmware for the panel: made by tools/release.ps1, do not edit */\nwindow.PIP_FIRMWARE = ")
     json.dump(info, f)
     f.write(';\n')
+index_html = os.path.join(os.path.dirname(os.path.dirname(out_file)), 'index.html')
+if os.path.exists(index_html):
+    tag = time.strftime('%Y%m%d%H%M%S')
+    html = open(index_html, encoding='utf-8').read()
+    new_html = re.sub(r'src="firmware/firmware\.js(?:\?v=[^"]*)?"', f'src="firmware/firmware.js?v={tag}"', html, count=1)
+    if new_html != html:
+        open(index_html, 'w', encoding='utf-8', newline='\n').write(new_html)
 size = sum(len(base64.b64decode(p['data'])) for p in parts)
-print(f'docs/firmware/firmware.js: {ver}, {len(parts)} parts, {size // 1024} KB')
+print(f'docs/firmware/firmware.js: {ver} ({built}), {len(parts)} parts, {size // 1024} KB')
 '@
 $Py | python - $BuildPath $OutFile $CmakeFile
 if ($LASTEXITCODE -ne 0) { throw "Packing firmware.js failed" }

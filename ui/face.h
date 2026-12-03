@@ -48,5 +48,8 @@ face_rect_t face_draw(face_t *f, uint16_t *buf, int w, int h);
    when the frame is in buf. The caller must not touch f or buf meanwhile. NULL = draw in place, synchronously. */
 extern void (*face_start)(face_t *f, uint16_t *buf, int w, int h);
 extern volatile int face_busy;
+/* Optional (firmware): stream the front canvas directly to the panel without copying through LVGL's frame buffer. */
+extern void (*face_present)(const uint16_t *buf, int y1, int y2);
+extern volatile int face_panel_busy;
 
 extern void (*face_parallel)(void (*job)(void *ctx, int y0, int y1), void *ctx, int y0, int y1);

@@ -168,7 +168,8 @@ static struct {
     face_t rface;              /* the frame being drawn in the background: a snapshot of face */
     face_rect_t front_rects[4], back_rects[4], liq_rects[4];
     liq_snap_t liq_snap;
-    bool pending, liq_was;
+    bool pending, liq_was, direct_was;
+    uint32_t last_overlay_tick;
     int eye_style;             /* PIP_EYES_PLAIN (0) or PIP_EYES_LIQUID (1), preserved across eco mode */
     lv_color_t liq_tint_col;
     lv_opa_t liq_tint_opa;
@@ -1433,6 +1434,24 @@ static uint32_t pip_target_frame_ms(void)
     return IDLE_FRAME_MS;
 }
 
+static bool fx_any_alive(void)
+{
+    for (int i = 0; i < N_SWEAR; i++) if (swear[i].life > 0) return true;
+    for (int i = 0; i < N_DROPS; i++) if (drops[i].life > 0) return true;
+    return false;
+}
+
+static bool can_direct_raw(void)
+{
+    if (!face_present || s.dark || pip_eyes_liquid_now()) return false;
+    if (lv_obj_has_flag(s.canvas, LV_OBJ_FLAG_HIDDEN)) return false;
+    if (lv_obj_get_screen(s.canvas) != lv_screen_active()) return false;
+    if (lv_display_get_screen_prev(NULL) != NULL) return false;
+    if (s.text_shown || s.fx_shown != FX_NONE || fx_any_alive() || dev.on) return false;
+    if (lv_obj_get_child_count(lv_layer_top()) > 0 || lv_obj_get_child_count(lv_layer_sys()) > 0) return false;
+    return true;
+}
+
 static void tick_cb(lv_timer_t *t)
 {
     (void)t;
@@ -1441,6 +1460,8 @@ static void tick_cb(lv_timer_t *t)
     update(fminf(el / 1000.0f, 0.1f));
     if (s.dark || lv_obj_get_screen(s.canvas) != lv_screen_active()) { /* dark, or an app is open: keep living, skip drawing */
         if (s.dark) s.liq_was = false;
+        s.direct_was = false;
+        s.last_overlay_tick = lv_tick_get();
         s.last_swap = lv_tick_get(); /* and the time away is no slow frame */
         return;
     }
@@ -1448,6 +1469,8 @@ static void tick_cb(lv_timer_t *t)
     if (pip_eyes_liquid_now()) {
         if (face_start && face_busy) return; /* let any in-flight background plain frame finish first */
         s.pending = false;
+        s.direct_was = false;
+        s.last_overlay_tick = lv_tick_get();
         if (s.liq_was && lv_tick_elaps(s.last_draw) < frame_ms) return;
         liq_snap_t snap = liquid_snapshot();
         if (s.liq_was && liquid_snap_same(&s.liq_snap, &snap)) {
@@ -1477,18 +1500,50 @@ static void tick_cb(lv_timer_t *t)
     }
     if (s.liq_was) {
         s.liq_was = false;
+        s.direct_was = false;
+        s.last_overlay_tick = lv_tick_get();
         lv_obj_invalidate(s.canvas);
     }
+    bool direct_ok = can_direct_raw();
+    if (!direct_ok) {
+        s.last_overlay_tick = lv_tick_get();
+        if (s.direct_was) {
+            s.direct_was = false;
+            lv_obj_invalidate(s.canvas); /* bring LVGL's fb back in sync with our latest front buffer */
+        }
+    }
+    bool direct = direct_ok && (s.direct_was || lv_tick_elaps(s.last_overlay_tick) > 60);
     uint32_t plain_ms = pip_plain_frame_ms();
-    if (face_start) { /* the firmware draws the next frame in the background while LVGL shows this one */
+    if (face_start) { /* the firmware draws the next frame in the background while the panel/LVGL shows this one */
         if (face_busy) return;
-        if (s.pending) { /* it is ready: swap the canvases and redraw where the eyes were and are */
+        if (s.pending) { /* it is ready: swap the canvases and present where the eyes were and are */
+            if (face_panel_busy) return; /* never overwrite s.buf while panel_task is streaming it */
             uint8_t *d = s.buf->data;
             s.buf->data = s.back->data, s.back->data = d;
-            dev_paint((uint16_t *)s.buf->data, s.rface.drawn);
-            redraw(s.front_rects, s.rface.drawn);
-            lv_timer_t *rt = lv_display_get_refr_timer(NULL);
-            if (rt) lv_timer_ready(rt); /* flush the swapped canvas right away instead of waiting up to 16 ms */
+            if (direct) {
+                int y1 = SCR, y2 = -1;
+                if (!s.direct_was) {
+                    y1 = 0, y2 = SCR - 1;
+                    s.direct_was = true;
+                } else {
+                    for (int i = 0; i < 4; i++) {
+                        if (s.front_rects[i].x2 >= s.front_rects[i].x1) {
+                            if (s.front_rects[i].y1 < y1) y1 = s.front_rects[i].y1;
+                            if (s.front_rects[i].y2 > y2) y2 = s.front_rects[i].y2;
+                        }
+                        if (s.rface.drawn[i].x2 >= s.rface.drawn[i].x1) {
+                            if (s.rface.drawn[i].y1 < y1) y1 = s.rface.drawn[i].y1;
+                            if (s.rface.drawn[i].y2 > y2) y2 = s.rface.drawn[i].y2;
+                        }
+                    }
+                }
+                if (y2 >= y1) face_present((const uint16_t *)s.buf->data, y1, y2);
+            } else {
+                dev_paint((uint16_t *)s.buf->data, s.rface.drawn);
+                redraw(s.front_rects, s.rface.drawn);
+                lv_timer_t *rt = lv_display_get_refr_timer(NULL);
+                if (rt) lv_timer_ready(rt); /* flush the swapped canvas right away instead of waiting up to 16 ms */
+            }
             memcpy(s.back_rects, s.front_rects, sizeof s.back_rects);
             memcpy(s.front_rects, s.rface.drawn, sizeof s.front_rects);
             s.pending = false;
@@ -1634,6 +1689,7 @@ void pip_create(lv_obj_t *parent)
     s.blink_t = -1;
     s.next_blink = 2;
     s.last_tick = lv_tick_get();
+    s.last_overlay_tick = s.last_tick;
     s.tick_timer = lv_timer_create(tick_cb, face_start ? 4 : 16, NULL); /* in the background mode a finished frame is picked up quickly */
 }
 

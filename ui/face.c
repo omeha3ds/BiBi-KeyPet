@@ -411,6 +411,8 @@ FACE_HOT static void eye_rows(const face_t *f, const eye_t *e, const eye_setup_t
         }
         const float sy_c1d = sy * c1d, sy_c1g = sy * c1g, sy_c1t1 = sy * c1t1, sy_c1t2 = sy * c1t2;
         const float b2sy = 2 * B * sy, csy2 = C * sy * sy, bsy = B * sy, csy = C * sy;
+        const float w0 = 1.0f - bfy;
+        const bool need_euv = lid > 0 || smile > 0 || (e->wet > 0 && !plain);
         bool row_pd = false;
         for (int x = r.x1, i = 0; x <= r.x2; x++, i++) {
             if (x < xa || x > xb || (x >= k0a && x <= k0b) || (x >= k1a && x <= k1b)) { prev_row[i] = left = NAN; continue; } /* nothing here */
@@ -422,7 +424,7 @@ FACE_HOT static void eye_rows(const face_t *f, const eye_t *e, const eye_setup_t
             if (L0 && x >= P.x1 && x <= P.x2 && x >= fa && x <= fb && !(x >= h0a && x <= h0b)) {
                 int bx = (x - P.x1) >> 1;
                 float c00 = L0->pd[bx], c01 = L0->pd[bx + 1], c10 = L1->pd[bx], c11 = L1->pd[bx + 1];
-                float lo = mn(mn(c00, c01), mn(c10, c11)), hi = mx(mx(c00, c01), mx(c10, c11)), thr = hi - lo + grad_hint;
+                float lo = mn(mn(c00, c01), mn(c10, c11)), hi = mx(mx(c00, c01), mx(c10, c11)), thr = 0.55f * (hi - lo) + grad_hint;
                 bool white = lo > thr;
                 bool black = !white && hi < -thr && (!has_glint || mn(mn(L0->gd[bx], L0->gd[bx + 1]), mn(L1->gd[bx], L1->gd[bx + 1])) > 2 * thr);
                 if (white || black) {
@@ -430,7 +432,7 @@ FACE_HOT static void eye_rows(const face_t *f, const eye_t *e, const eye_setup_t
                     bool all_real = L0->real[bx] && L0->real[bx + 1] && L1->real[bx] && L1->real[bx + 1];
                     if (all_real) {
                         float fx = (x + 0.5f - (P.x1 + 2 * bx)) * 0.5f; /* the field, bilinear: neighbours' gradients stay true */
-                        float pdi = (c00 + (c01 - c00) * fx) * (1 - bfy) + (c10 + (c11 - c10) * fx) * bfy;
+                        float pdi = (c00 + (c01 - c00) * fx) * w0 + (c10 + (c11 - c10) * fx) * bfy;
                         prev_row[i] = left = pdi;
                         row_pd = true;
                     } else {
@@ -461,20 +463,23 @@ FACE_HOT static void eye_rows(const face_t *f, const eye_t *e, const eye_setup_t
             if (cov <= 0) { PE(2); prev_row[i] = left = NAN; continue; } /* leave what is behind */
 
             /* lids and smile are flat cuts in the rolled eye frame */
-            float eu = cr * u + sr * v, ev = -sr * u + cr * v;
+            float eu = 0, ev = 0;
             float d_edge = d_ell;
-            if (lid > 0) {
-                float dl = (ev - (lid_y + e->tilt * eu)) * lid_n;
-                cov *= clamp01(dl + 0.5f);
-                if (dl < d_edge) d_edge = dl;
+            if (need_euv) {
+                eu = cr * u + sr * v, ev = -sr * u + cr * v;
+                if (lid > 0) {
+                    float dl = (ev - (lid_y + e->tilt * eu)) * lid_n;
+                    cov *= clamp01(dl + 0.5f);
+                    if (dl < d_edge) d_edge = dl;
+                }
+                if (smile > 0) {
+                    float dy = ev - cut_y;
+                    float ds = sqrt_fast(eu * eu + dy * dy) - cut_r;
+                    cov *= clamp01(ds + 0.5f);
+                    if (ds < d_edge) d_edge = ds;
+                }
+                if (cov <= 0) { PE(2); prev_row[i] = left = NAN; continue; }
             }
-            if (smile > 0) {
-                float dy = ev - cut_y;
-                float ds = sqrt_fast(eu * eu + dy * dy) - cut_r;
-                cov *= clamp01(ds + 0.5f);
-                if (ds < d_edge) d_edge = ds;
-            }
-            if (cov <= 0) { PE(2); prev_row[i] = left = NAN; continue; }
             float rim_a = has_rim ? clamp01(rw - d_edge + 0.5f) : 0;
 
             bool near_pupil = x >= s->pupil.x1 && x <= s->pupil.x2 && y >= s->pupil.y1 && y <= s->pupil.y2;
@@ -667,6 +672,8 @@ FACE_HOT static void frame_rows(void *ctx, int y0, int y1)
 void (*face_parallel)(void (*job)(void *ctx, int y0, int y1), void *ctx, int y0, int y1);
 void (*face_start)(face_t *f, uint16_t *buf, int w, int h);
 volatile int face_busy;
+void (*face_present)(const uint16_t *buf, int y1, int y2);
+volatile int face_panel_busy;
 
 face_rect_t face_draw(face_t *f, uint16_t *buf, int w, int h)
 {
