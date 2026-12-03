@@ -25,6 +25,7 @@ typedef struct {
 } pip_info_t;
 
 void pip_create(lv_obj_t *parent);
+void pip_face_ready(void);                        /* wake Pip's tick immediately when a background face render completes */
 void pip_set_mood(int mood);                      /* pin a mood by hand (turns the automatic one off) */
 void pip_auto(bool on);                           /* mood follows the pet's needs and day */
 void pip_time(int64_t unix_s, int tz_min);        /* wall clock, call often; the pet catches up any gap */

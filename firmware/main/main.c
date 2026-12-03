@@ -503,7 +503,7 @@ static void audio_task(void *arg)
     esp_codec_dev_sample_info_t fs = {.sample_rate = AUDIO_RATE, .channel = 1, .bits_per_sample = 16};
     esp_codec_dev_open(spk, &fs);
     esp_codec_dev_set_out_vol(spk, 70);
-    xTaskCreate(mic_task, "mic", 3072, NULL, 4, NULL); /* after the speaker: it set up the I2S both share */
+    xTaskCreatePinnedToCore(mic_task, "mic", 3072, NULL, 3, NULL, 0); /* after the speaker: keep Core 1 free for face_worker */
     static int16_t buf[256];
     bool open = true;
     for (;;) {
@@ -669,16 +669,20 @@ static void touch_read(lv_indev_t *indev, lv_indev_data_t *data)
 
 static uint32_t tick_ms(void) { return (uint32_t)(esp_timer_get_time() / 1000); }
 
+static TaskHandle_t lvgl_handle;
 static void lvgl_task(void *arg)
 {
+    bool face_woke = false;
     for (;;) {
         ui_lock();
+        if (face_woke && panel_lit) pip_face_ready();
         uint32_t wait = lv_timer_handler();
         ui_unlock();
-        /* Pip's tick asks every 4 ms; dark, nothing is drawn, so 20 times a second lets the chip sleep between */
+        /* Pip's tick asks every 4 ms (and wakes immediately when face_master finishes); dark, 20 Hz lets the chip sleep */
         uint32_t cap = panel_lit ? 10 : 50;
         if (!panel_lit) wait = cap;
-        vTaskDelay(pdMS_TO_TICKS(wait < 1 ? 1 : wait > cap ? cap : wait));
+        uint32_t ms = wait < 1 ? 1 : wait > cap ? cap : wait;
+        face_woke = ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(ms)) > 0;
     }
 }
 
@@ -788,7 +792,9 @@ static void face_master_task(void *arg)
     for (;;) {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
         face_draw(face_job.f, face_job.buf, face_job.w, face_job.h);
+        __sync_synchronize();
         face_busy = 0;
+        if (lvgl_handle) xTaskNotifyGive(lvgl_handle);
     }
 }
 
@@ -825,7 +831,7 @@ void app_main(void)
     /* on the core LVGL is not pinned to; same priority so it gets the CPU as soon as a band is ready */
     xTaskCreatePinnedToCore(face_worker_task, "face", 6144, NULL, 6, &face_worker, 1);
     face_parallel = face_two_cores;
-    xTaskCreatePinnedToCore(face_master_task, "face bg", 6144, NULL, 4, &face_master, 0);
+    xTaskCreatePinnedToCore(face_master_task, "face bg", 6144, NULL, 5, &face_master, 0);
     face_start = face_start_bg;
     lv_display_t *disp = display_start();
     brightness(bright);
@@ -849,11 +855,11 @@ void app_main(void)
     shell_button(PIP_BTN_PWR); /* into the menu */
 #endif
     ui_unlock();
-    xTaskCreatePinnedToCore(lvgl_task, "lvgl", 8192, NULL, 6, NULL, 0); /* core 0; the face worker has core 1 */
+    xTaskCreatePinnedToCore(lvgl_task, "lvgl", 8192, NULL, 6, &lvgl_handle, 0); /* core 0; the face worker has core 1 */
 
     voice_init(AUDIO_RATE);
-    xTaskCreate(sensors_task, "sensors", 4096, NULL, 5, NULL);
-    xTaskCreate(audio_task, "audio", 4096, NULL, 6, NULL);
+    xTaskCreatePinnedToCore(sensors_task, "sensors", 4096, NULL, 4, NULL, 0);
+    xTaskCreatePinnedToCore(audio_task, "audio", 4096, NULL, 6, NULL, 0);
     ble_start();
     debug_start();
 }

@@ -163,6 +163,7 @@ typedef struct {
 
 static struct {
     lv_obj_t *canvas, *liquid, *text;
+    lv_timer_t *tick_timer;
     lv_draw_buf_t *buf, *back; /* back: a second canvas when the face renders in the background (face_start) */
     face_t rface;              /* the frame being drawn in the background: a snapshot of face */
     face_rect_t front_rects[4], back_rects[4], liq_rects[4];
@@ -1486,6 +1487,8 @@ static void tick_cb(lv_timer_t *t)
             s.buf->data = s.back->data, s.back->data = d;
             dev_paint((uint16_t *)s.buf->data, s.rface.drawn);
             redraw(s.front_rects, s.rface.drawn);
+            lv_timer_t *rt = lv_display_get_refr_timer(NULL);
+            if (rt) lv_timer_ready(rt); /* flush the swapped canvas right away instead of waiting up to 16 ms */
             memcpy(s.back_rects, s.front_rects, sizeof s.back_rects);
             memcpy(s.front_rects, s.rface.drawn, sizeof s.front_rects);
             s.pending = false;
@@ -1631,7 +1634,12 @@ void pip_create(lv_obj_t *parent)
     s.blink_t = -1;
     s.next_blink = 2;
     s.last_tick = lv_tick_get();
-    lv_timer_create(tick_cb, face_start ? 4 : 16, NULL); /* in the background mode a finished frame is picked up quickly */
+    s.tick_timer = lv_timer_create(tick_cb, face_start ? 4 : 16, NULL); /* in the background mode a finished frame is picked up quickly */
+}
+
+void pip_face_ready(void)
+{
+    if (s.tick_timer) lv_timer_ready(s.tick_timer);
 }
 
 void pip_glance(float x, float y, float secs)
